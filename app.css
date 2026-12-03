@@ -212,3 +212,5 @@ input.in.w-full, textarea.in.w-full { width: 100%; }
   .prop, .field { grid-template-columns: 104px 1fr; }
   h1.title, input.title { font-size: 26px; }
 }
+
+.stale { color: var(--faint); font-size: 12px; margin: 0 0 8px; }

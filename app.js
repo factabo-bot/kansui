@@ -4,7 +4,7 @@
 //        ＋ ntfyのデータ用トピックの最新1通（最大15分遅れの値）
 // 設計：vault 30_Blueberry/ベランダ潅水装置/ベランダ_日射比例潅水_データ記録と遠隔設定_設計.md
 
-const APP_VER = '1.9.0';
+const APP_VER = '1.10.0';
 const LS_KEY = 'kansui-app';
 const DEFAULT_REPO = 'factabo-bot/veranda-kansui';
 const JST = 9 * 3600;
@@ -19,6 +19,7 @@ const S = {
   files: {},          // path -> 配列（jsonl）/ null（ない）
   latest: null,       // ntfyの最新1通（変換済み）
   loading: false, error: null,
+  cachedAt: null,     // 端末に残した前回の記録を表示している間だけ、その読んだ時刻
   view: { range: 14, metric: 'peak', dayFull: false },
   diag: null,         // 測定モード { start, samples: Map, es }
 };
@@ -116,31 +117,81 @@ function errText(e) {
 }
 
 // ---- 読み込み ----------------------------------------------------------------
-async function loadCore() {
+// quiet：前回の記録を表示したまま裏で読み直す。失敗しても画面は消さず、知らせるだけ
+async function loadCore({ quiet = false } = {}) {
   if (!S.settings.token) { S.error = 'no-token'; return; }
-  S.loading = true; S.error = null; render();
+  quiet = quiet && !!S.programs;
+  S.loading = true; S.error = null;
+  if (!quiet) render();
   try {
-    const [topics, status, prog] = await Promise.all([
-      gh('config/topics.json', { raw: true }),
-      gh('data/status.json', { raw: true }),
-      gh('config/programs.json'),
+    // 待つ段を減らすため、設定・今月の記録・ntfyを同時に取りに行く（ntfyのトピック名は前回の値を使う）
+    const mo = todayKey().slice(0, 7);
+    const monthPaths = ['q15', 'shots', 'events'].map(k => `data/${k}/${mo}.jsonl`);
+    const knownTopics = S.topics;
+    const [[topics, status, prog, ...months], live0] = await Promise.all([
+      Promise.all([
+        gh('config/topics.json', { raw: true }),
+        gh('data/status.json', { raw: true }),
+        gh('config/programs.json'),
+        ...monthPaths.map(p => gh(p, { raw: true }).catch(() => null)),
+      ]),
+      knownTopics ? fetchLatest(knownTopics) : null,
     ]);
     if (topics === null && prog === null) { S.error = 'no-repo'; return; }
-    S.topics = topics ? JSON.parse(topics) : null;
+    const newTopics = topics ? JSON.parse(topics) : null;
+    const sameTopics = JSON.stringify(newTopics) === JSON.stringify(knownTopics);
+    const live = live0 && sameTopics ? live0 : await fetchLatest(newTopics);
+    S.topics = newTopics;
     S.status = status ? JSON.parse(status) : null;
     if (prog) {
       S.programs = JSON.parse(b64decodeUtf8(prog.content));
       S.programsSha = prog.sha;
       if (!S.draft || !isDirty()) S.draft = clone(S.programs);
     }
-    S.files = {};
+    // 過ぎた月の記録は変わらないので残す。ただし月初め2日間は、先月末の分の取り込み遅れがあるので読み直す
+    const old = S.files; S.files = {};
+    if (jst(nowTs()).d > 2) for (const [p, v] of Object.entries(old)) if (!p.endsWith(`${mo}.jsonl`)) S.files[p] = v;
+    monthPaths.forEach((p, i) => { S.files[p] = parseJsonl(months[i]); });
+    S.latest = live.latest; S.liveNotices = live.notices;
+    S.cachedAt = null;
     kickCollect();
-    await loadLatest();
+    saveSnapshot();
   } catch (e) {
-    S.error = errText(e);
+    if (quiet) toast(`${errText(e)}（前回の記録を表示しています）`, 5000);
+    else S.error = errText(e);
   } finally {
     S.loading = false;
   }
+}
+
+// ---- 端末に残す前回の記録 ----------------------------------------------------
+// localStorageは同じオリジンのほかのアプリと容量を分け合うので、Cache Storageに置く。名前はアプリ名で始める
+const SNAP_CACHE = 'kansui-app-data';
+const SNAP_URL = './__snapshot__.json';
+async function saveSnapshot() {
+  if (!('caches' in window)) return;
+  try {
+    // 今月と先月の分だけ残す（月末で1か月約0.5MB）
+    const keep = monthsBetween(addDays(todayKey(), -31), todayKey());
+    const files = {};
+    for (const [p, v] of Object.entries(S.files)) if (keep.some(m => p.endsWith(`${m}.jsonl`))) files[p] = v;
+    const snap = { repo: S.settings.repo, savedAt: nowTs(), topics: S.topics, status: S.status, programs: S.programs, programsSha: S.programsSha, latest: S.latest, liveNotices: S.liveNotices, files };
+    const c = await caches.open(SNAP_CACHE);
+    await c.put(SNAP_URL, new Response(JSON.stringify(snap), { headers: { 'Content-Type': 'application/json' } }));
+  } catch (e) { /* 残せなくても動く */ }
+}
+async function loadSnapshot() {
+  if (!('caches' in window) || !S.settings.token) return false;
+  try {
+    const c = await caches.open(SNAP_CACHE);
+    const res = await c.match(SNAP_URL);
+    if (!res) return false;
+    const snap = await res.json();
+    if (snap.repo !== S.settings.repo || !snap.programs) return false;
+    Object.assign(S, { topics: snap.topics, status: snap.status, programs: snap.programs, programsSha: snap.programsSha, latest: snap.latest, liveNotices: snap.liveNotices || [], files: snap.files || {}, cachedAt: snap.savedAt });
+    S.draft = clone(S.programs);
+    return true;
+  } catch (e) { return false; }
 }
 
 // GitHubの毎時の実行は混雑で飛ばされ、実際は2〜9時間おきだった（2026-10-06確認）。
@@ -167,25 +218,36 @@ async function kickCollect() {
 }
 
 async function loadLatest() {
-  S.latest = null;
-  S.liveNotices = [];
-  if (S.topics?.notify) {
-    try {
-      const res = await fetch(`https://ntfy.sh/${encodeURIComponent(S.topics.notify)}/json?poll=1&since=12h`, { cache: 'no-store' });
-      if (res.ok) {
-        for (const line of (await res.text()).split('\n')) {
-          if (!line.trim()) continue;
-          const ev = JSON.parse(line);
-          if (ev.event === 'message') S.liveNotices.push({ ts: ev.time, id: ev.id, message: ev.message || '', priority: ev.priority || 3 });
-        }
+  const live = await fetchLatest(S.topics);
+  S.latest = live.latest; S.liveNotices = live.notices;
+  saveSnapshot();
+}
+// 通知の履歴と最新の記録を同時に読む。途中で画面を描いても空にならないよう、結果は最後にまとめて返す
+async function fetchLatest(topics) {
+  const [notices, latest] = await Promise.all([fetchNotices(topics), fetchData(topics)]);
+  return { notices, latest };
+}
+async function fetchNotices(topics) {
+  const out = [];
+  if (!topics?.notify) return out;
+  try {
+    const res = await fetch(`https://ntfy.sh/${encodeURIComponent(topics.notify)}/json?poll=1&since=12h`, { cache: 'no-store' });
+    if (res.ok) {
+      for (const line of (await res.text()).split('\n')) {
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if (ev.event === 'message') out.push({ ts: ev.time, id: ev.id, message: ev.message || '', priority: ev.priority || 3 });
       }
-    } catch (e) { /* 通知の履歴が取れなくても表示は続ける */ }
-  }
-  if (!S.topics?.data) return;
+    }
+  } catch (e) { /* 通知の履歴が取れなくても表示は続ける */ }
+  return out;
+}
+async function fetchData(topics) {
+  if (!topics?.data) return null;
   try {
     // 最新1通だけだと、装置が再起動した直後は中身が空になる。リポジトリに取り込まれる前の分も拾うため、直近6時間分をまとめて読む
-    const res = await fetch(`https://ntfy.sh/${encodeURIComponent(S.topics.data)}/json?poll=1&since=6h`, { cache: 'no-store' });
-    if (!res.ok) return;
+    const res = await fetch(`https://ntfy.sh/${encodeURIComponent(topics.data)}/json?poll=1&since=6h`, { cache: 'no-store' });
+    if (!res.ok) return null;
     const q = new Map(), sh = new Map();
     let last = null, lastNow = null;
     for (const line of (await res.text()).split('\n')) {
@@ -199,14 +261,14 @@ async function loadLatest() {
       // 再起動の直後は測る前の0が入っているので、電池が0の「いま」は使わない
       if (m.now && m.now[2] > 0 && (!lastNow || m.now[0] >= lastNow[0])) lastNow = m.now;
     }
-    if (!last) return;
-    S.latest = {
+    if (!last) return null;
+    return {
       received: last.ev.time, fw: last.m.fw, cfg: last.m.cfg, p: last.m.p,
       now: lastNow ? { ts: lastNow[0], solar_v: lastNow[1] / 100, bat_v: lastNow[2] / 100, refill_low: !!lastNow[3] } : null,
       q: [...q.values()],
       s: [...sh.values()],
     };
-  } catch (e) { /* 最新が取れなくてもリポジトリの記録で表示する */ }
+  } catch (e) { return null; /* 最新が取れなくてもリポジトリの記録で表示する */ }
 }
 
 async function ensureMonths(months) {
@@ -218,6 +280,7 @@ async function ensureMonths(months) {
   if (!need.length) return;
   const res = await Promise.all(need.map(p => gh(p, { raw: true }).catch(() => null)));
   need.forEach((p, i) => { S.files[p] = parseJsonl(res[i]); });
+  saveSnapshot();
 }
 function monthsBetween(fromKey, toKey) {
   const out = []; let [y, m] = fromKey.split('-').map(Number); const [ty, tm] = toKey.split('-').map(Number);
@@ -382,6 +445,10 @@ async function render() {
     else { page.innerHTML = '<p class="skeleton">読み込んでいます…</p>'; await renderToday(page, r.arg || todayKey()); }
   } catch (e) {
     page.innerHTML = `<h1 class="title">表示できませんでした</h1>${callout('err', esc(errText(e)))}`;
+  }
+  if (S.cachedAt && (r.name === 'today' || r.name === 'history')) {
+    const t = jst(S.cachedAt);
+    page.insertAdjacentHTML('afterbegin', `<p class="stale">${S.loading ? '最新を読み込み中…' : '前回の記録'}（${t.m}/${t.d} ${t.hh}:${pad(t.mm)} に読んだ分を表示）</p>`);
   }
   updateSavebar();
 }
@@ -1091,8 +1158,9 @@ window.addEventListener('beforeunload', e => { if (isDirty()) { e.preventDefault
 document.addEventListener('visibilitychange', async () => {
   // 画面に戻ってきたら、今日の画面だけ最新にする（編集中は読み直さない）
   if (document.visibilityState === 'visible' && S.settings.token && !isDirty() && route().name === 'today') {
-    await loadCore(); render();
+    await loadCore({ quiet: true }); render();
   }
 });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-(async () => { render(); await loadCore(); render(); })();
+// 前回の記録があればまず表示し、最新は裏で読む
+(async () => { await loadSnapshot(); const p = loadCore({ quiet: true }); render(); await p; render(); })();
